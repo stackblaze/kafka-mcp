@@ -89,12 +89,24 @@ class KafkaManager:
         return self.config.get("bootstrap.servers", "localhost:9092")
 
     def _get_admin_client(self) -> KafkaAdminClient:
-        if self.admin_client is None:
-            self.admin_client = KafkaAdminClient(
-                bootstrap_servers=self._bootstrap(),
-                client_id=self.config.get("client.id", "kubero-kafka-mcp"),
-                **self._client_kwargs(),
-            )
+        # Always use a FRESH admin client. kafka-python's admin connection goes
+        # stale once the broker idle-closes it, and reusing it *hangs* rather
+        # than reconnecting. Admin ops are infrequent + interactive, so the ~1s
+        # reconnect is fine; request_timeout_ms guarantees we never hang past
+        # the chat broker's call timeout.
+        if self.admin_client is not None:
+            try:
+                self.admin_client.close()
+            except Exception:
+                pass
+            self.admin_client = None
+        self.admin_client = KafkaAdminClient(
+            bootstrap_servers=self._bootstrap(),
+            client_id=self.config.get("client.id", "kubero-kafka-mcp"),
+            request_timeout_ms=20000,
+            api_version_auto_timeout_ms=15000,
+            **self._client_kwargs(),
+        )
         return self.admin_client
 
     def _get_producer(self) -> KafkaProducer:
@@ -102,6 +114,9 @@ class KafkaManager:
             self.producer = KafkaProducer(
                 bootstrap_servers=self._bootstrap(),
                 value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+                request_timeout_ms=20000,
+                api_version_auto_timeout_ms=15000,
+                max_block_ms=20000,
                 **self._client_kwargs(),
             )
         return self.producer
