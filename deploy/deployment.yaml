@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-mcp
+  namespace: kubero-mcp
+  labels:
+    app.kubernetes.io/name: kafka-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kafka-mcp
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafka-mcp
+    spec:
+      containers:
+      - name: kafka-mcp
+        # Tag patched to the released sb.NN on deploy (kubectl set image).
+        image: ghcr.io/stackblaze/kafka-mcp:latest
+        imagePullPolicy: IfNotPresent
+        # Long-lived per-type service: ONE instance serves every Kafka add-on in
+        # this cluster. No bootstrap at boot — the kubero broker passes the
+        # target cluster + access mode per request via X-Kubero-DB-URI
+        # (kafka://host:9092) / X-Kubero-Access-Mode (connection-from-request).
+        args:
+        - --transport
+        - streamable-http
+        - --connection-from-request
+        - --streamable-http-host
+        - 0.0.0.0
+        - --streamable-http-port
+        - "3010"
+        ports:
+        - name: http
+          containerPort: 3010
+        # The MCP /mcp endpoint needs a session handshake, so probe the TCP port
+        # rather than an HTTP path. Liveness == listening.
+        readinessProbe:
+          tcpSocket:
+            port: http
+          periodSeconds: 5
+        livenessProbe:
+          tcpSocket:
+            port: http
+          periodSeconds: 15
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          runAsNonRoot: true
+          capabilities:
+            drop: ["ALL"]

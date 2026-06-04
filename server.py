@@ -1,85 +1,109 @@
 #!/usr/bin/env python3
 """
-Kafka MCP Server - A Model Context Protocol server for Kafka operations using FastMCP
+Kafka MCP Server — a Model Context Protocol server for Kafka, using FastMCP.
+
+stackblaze fork: each tool resolves its KafkaManager per request (the target
+bootstrap + access mode arrive as HTTP headers from the kubero chat broker —
+see kafka_connection.get_manager). Write tools refuse under restricted mode.
 """
 
 import json
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import FastMCP
 
+from kafka_connection import get_manager
 from kafka_utils import (
     KAFKA_BEST_PRACTICES,
     KAFKA_PERFORMANCE_TUNING,
     KAFKA_TROUBLESHOOTING_GUIDE,
-    KafkaManager,
+    RestrictedError,
 )
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("kafka-mcp-server")
 
-
-@dataclass
-class KafkaContext:
-    """Application context holding Kafka manager"""
-
-    kafka_manager: Optional[KafkaManager] = None
+mcp = FastMCP("Kafka MCP Server")
 
 
-# Create the FastMCP server with lifespan management
-@asynccontextmanager
-async def kafka_lifespan(server: FastMCP) -> AsyncIterator[KafkaContext]:
-    """Manage Kafka connections lifecycle"""
-    context = KafkaContext()
-    try:
-        yield context
-    finally:
-        if context.kafka_manager:
-            context.kafka_manager.close()
+def _err(e: Exception) -> str:
+    if isinstance(e, RestrictedError):
+        return f"Refused: {e}"
+    return f"Error: {e}"
 
 
-# Initialize the MCP server
-mcp = FastMCP("Kafka MCP Server", lifespan=kafka_lifespan)
-
+# ---------- Read tools (available in restricted mode) ----------
 
 @mcp.tool()
-def kafka_initialize_connection(config_file: str, ctx: Context) -> str:
-    """Connect to Kafka using a properties file"""
+def kafka_cluster_info() -> str:
+    """Cluster id + broker list for the selected Kafka add-on."""
     try:
-        kafka_manager = KafkaManager(config_file)
-        # Store in the lifespan context
-        ctx.request_context.lifespan_context.kafka_manager = kafka_manager
-        return f"Successfully connected to Kafka using config file: {config_file}"
+        return json.dumps(get_manager().cluster_info(), indent=2)
     except Exception as e:
-        return f"Failed to connect to Kafka: {str(e)}"
+        return _err(e)
 
 
 @mcp.tool()
-def kafka_list_topics(ctx: Context) -> str:
-    """List all topics in the Kafka cluster"""
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Error: Not connected to Kafka. Please use kafka_initialize_connection first."
-
+def kafka_list_topics() -> str:
+    """List all topics in the Kafka cluster."""
     try:
-        topics = kafka_manager.list_topics()
-        if topics:
-            topics_info = []
-            for topic in topics:
-                topics_info.append(
-                    f"• {topic['name']} (partitions: {topic['partitions']}, replication: {topic['replication_factor']})"
-                )
-            return f"Topics in Kafka cluster:\n" + "\n".join(topics_info)
-        else:
+        topics = get_manager().list_topics()
+        if not topics:
             return "No topics found in the Kafka cluster."
+        return "Topics in Kafka cluster:\n" + "\n".join(
+            f"• {t['name']} (partitions: {t['partitions']}, replication: {t['replication_factor']})"
+            for t in topics
+        )
     except Exception as e:
-        return f"Error listing topics: {str(e)}"
+        return _err(e)
 
+
+@mcp.tool()
+def kafka_get_topic_info(name: str) -> str:
+    """Get detailed information about a specific topic (partitions, leaders, ISR)."""
+    try:
+        return json.dumps(get_manager().get_topic_info(name), indent=2)
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def kafka_list_consumer_groups() -> str:
+    """List all consumer groups in the cluster."""
+    try:
+        groups = get_manager().list_consumer_groups()
+        if not groups:
+            return "No consumer groups found."
+        return json.dumps(groups, indent=2)
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def kafka_describe_consumer_group(group_id: str) -> str:
+    """Per-partition committed offset + lag for a consumer group."""
+    try:
+        return json.dumps(get_manager().describe_consumer_group(group_id), indent=2)
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool()
+def kafka_consume_messages(
+    topic: str, max_messages: int = 20, from_beginning: bool = True
+) -> str:
+    """Peek up to `max_messages` from a topic (read-only; 5s timeout)."""
+    try:
+        return json.dumps(
+            get_manager().consume_messages(topic, max_messages, from_beginning),
+            indent=2,
+        )
+    except Exception as e:
+        return _err(e)
+
+
+# ---------- Write tools (refused under restricted mode) ----------
 
 @mcp.tool()
 def kafka_create_topic(
@@ -87,121 +111,58 @@ def kafka_create_topic(
     partitions: int = 1,
     replication_factor: int = 1,
     config: Optional[Dict[str, str]] = None,
-    ctx: Context = None,
 ) -> str:
-    """Create a new Kafka topic"""
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Error: Not connected to Kafka. Please use kafka_initialize_connection first."
-
+    """Create a new Kafka topic. (Refused on read-only add-ons.)"""
     try:
-        result = kafka_manager.create_topic(
-            name, partitions, replication_factor, config
+        return json.dumps(
+            get_manager().create_topic(name, partitions, replication_factor, config),
+            indent=2,
         )
-        return json.dumps(result, indent=2)
     except Exception as e:
-        return f"Error creating topic: {str(e)}"
+        return _err(e)
 
 
 @mcp.tool()
-def kafka_delete_topic(name: str, ctx: Context) -> str:
-    """Delete a Kafka topic"""
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Error: Not connected to Kafka. Please use kafka_initialize_connection first."
-
+def kafka_delete_topic(name: str) -> str:
+    """Delete a Kafka topic. (Refused on read-only add-ons.)"""
     try:
-        result = kafka_manager.delete_topic(name)
-        return json.dumps(result, indent=2)
+        return json.dumps(get_manager().delete_topic(name), indent=2)
     except Exception as e:
-        return f"Error deleting topic: {str(e)}"
-
-
-@mcp.tool()
-def kafka_get_topic_info(name: str, ctx: Context) -> str:
-    """Get detailed information about a specific topic"""
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Error: Not connected to Kafka. Please use kafka_initialize_connection first."
-
-    try:
-        result = kafka_manager.get_topic_info(name)
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return f"Error getting topic info: {str(e)}"
+        return _err(e)
 
 
 @mcp.tool()
 def kafka_send_message(
-    topic: str,
-    message: Optional[Any] = None,
-    key: Optional[str] = None,
-    ctx: Context = None,
+    topic: str, message: Optional[Any] = None, key: Optional[str] = None
 ) -> str:
-    """Send a message to a Kafka topic"""
+    """Produce a message to a Kafka topic. (Refused on read-only add-ons.)"""
     if message is None:
         return "Error: 'message' must be provided."
-
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Error: Not connected to Kafka. Please use kafka_initialize_connection first."
-
     try:
-        result = kafka_manager.send_message(topic, message, key)
-        return json.dumps(result, indent=2)
+        return json.dumps(get_manager().send_message(topic, message, key), indent=2)
     except Exception as e:
-        return f"Error sending message: {str(e)}"
+        return _err(e)
 
 
-@mcp.resource("kafka://topics")
-def get_all_topics() -> str:
-    """Provide all Kafka topics as a resource"""
-    ctx = mcp.get_context()
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Not connected to Kafka cluster"
+# ---------- Prompts ----------
 
-    try:
-        topics = kafka_manager.list_topics()
-        return json.dumps(topics, indent=2)
-    except Exception as e:
-        return f"Error fetching topics: {str(e)}"
-
-
-@mcp.resource("kafka://topic/{topic_name}")
-def get_topic_resource(topic_name: str) -> str:
-    """Provide specific topic information as a resource"""
-    ctx = mcp.get_context()
-    kafka_manager = ctx.request_context.lifespan_context.kafka_manager
-    if not kafka_manager:
-        return "Not connected to Kafka cluster"
-
-    try:
-        result = kafka_manager.get_topic_info(topic_name)
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return f"Error fetching topic info: {str(e)}"
-
-
-# Prompts
 @mcp.prompt()
 def kafka_troubleshoot(issue: str) -> str:
-    """Get comprehensive troubleshooting guidance for Kafka issues"""
+    """Get troubleshooting guidance for a Kafka issue."""
     return KAFKA_TROUBLESHOOTING_GUIDE.format(issue=issue)
 
 
 @mcp.prompt()
 def kafka_best_practices() -> str:
-    """Provide Kafka best practices guidance"""
+    """Provide Kafka best-practices guidance."""
     return KAFKA_BEST_PRACTICES
 
 
 @mcp.prompt()
 def kafka_performance_tuning() -> str:
-    """Provide Kafka performance tuning recommendations"""
+    """Provide Kafka performance-tuning recommendations."""
     return KAFKA_PERFORMANCE_TUNING
 
 
 if __name__ == "__main__":
-    # Run the server
     mcp.run()
