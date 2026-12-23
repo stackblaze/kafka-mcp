@@ -10,15 +10,18 @@ fail-safe surface the kubero chat broker grants on production add-ons.
 
 import json
 import logging
+import ssl
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from kafka import KafkaConsumer, KafkaProducer
 from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import (
+    IncompatibleBrokerVersion,
     InvalidPartitionsError,
     InvalidReplicationFactorError,
     KafkaError,
+    NoBrokersAvailable,
     TopicAlreadyExistsError,
     UnknownTopicOrPartitionError,
 )
@@ -29,6 +32,19 @@ logger = logging.getLogger("kafka-utils")
 
 class RestrictedError(PermissionError):
     """Raised when a write op is attempted on a read-only (restricted) add-on."""
+
+
+def scram_over_tls(username: str, password: str, ca_pem: str) -> Dict[str, Any]:
+    """Client settings: SCRAM-SHA-512 over TLS, trusting only the given CA."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # checks chain + host name
+    context.load_verify_locations(cadata=ca_pem)
+    return {
+        "security_protocol": "SASL_SSL",
+        "sasl_mechanism": "SCRAM-SHA-512",
+        "sasl_plain_username": username,
+        "sasl_plain_password": password,
+        "ssl_context": context,
+    }
 
 
 class KafkaManager:
@@ -47,10 +63,19 @@ class KafkaManager:
         self.producer = None
 
     @classmethod
-    def from_bootstrap(cls, bootstrap: str, restricted: bool = False) -> "KafkaManager":
+    def from_bootstrap(
+        cls,
+        bootstrap: str,
+        restricted: bool = False,
+        security: Optional[Dict[str, Any]] = None,
+    ) -> "KafkaManager":
         """Build a manager from a bootstrap-servers string (connection-from-request)."""
         return cls(
-            config={"bootstrap.servers": bootstrap, "client.id": "kubero-kafka-mcp"},
+            config={
+                "bootstrap.servers": bootstrap,
+                "client.id": "kubero-kafka-mcp",
+                **(security or {}),
+            },
             restricted=restricted,
         )
 
@@ -100,13 +125,26 @@ class KafkaManager:
             except Exception:
                 pass
             self.admin_client = None
-        self.admin_client = KafkaAdminClient(
-            bootstrap_servers=self._bootstrap(),
-            client_id=self.config.get("client.id", "kubero-kafka-mcp"),
-            request_timeout_ms=20000,
-            api_version_auto_timeout_ms=15000,
-            **self._client_kwargs(),
-        )
+        try:
+            self.admin_client = KafkaAdminClient(
+                bootstrap_servers=self._bootstrap(),
+                client_id=self.config.get("client.id", "kubero-kafka-mcp"),
+                request_timeout_ms=20000,
+                api_version_auto_timeout_ms=15000,
+                **self._client_kwargs(),
+            )
+        except ssl.SSLCertVerificationError as e:
+            raise ConnectionError("Kafka's certificate is not trusted") from e
+        except NoBrokersAvailable as e:
+            raise ConnectionError("Kafka cannot be reached") from e
+        except IncompatibleBrokerVersion as e:
+            # What kafka-python makes of a refused login while it still
+            # finds out the broker's version.
+            if "sasl_mechanism" not in self.config:
+                raise
+            raise ConnectionError(
+                "Kafka refused the username or password"
+            ) from e
         return self.admin_client
 
     def _get_producer(self) -> KafkaProducer:
