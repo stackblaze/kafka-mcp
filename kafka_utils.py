@@ -17,9 +17,11 @@ from typing import Any, Dict, List, Optional
 from kafka import KafkaConsumer, KafkaProducer
 from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import (
+    IncompatibleBrokerVersion,
     InvalidPartitionsError,
     InvalidReplicationFactorError,
     KafkaError,
+    NoBrokersAvailable,
     TopicAlreadyExistsError,
     UnknownTopicOrPartitionError,
 )
@@ -123,13 +125,26 @@ class KafkaManager:
             except Exception:
                 pass
             self.admin_client = None
-        self.admin_client = KafkaAdminClient(
-            bootstrap_servers=self._bootstrap(),
-            client_id=self.config.get("client.id", "kubero-kafka-mcp"),
-            request_timeout_ms=20000,
-            api_version_auto_timeout_ms=15000,
-            **self._client_kwargs(),
-        )
+        try:
+            self.admin_client = KafkaAdminClient(
+                bootstrap_servers=self._bootstrap(),
+                client_id=self.config.get("client.id", "kubero-kafka-mcp"),
+                request_timeout_ms=20000,
+                api_version_auto_timeout_ms=15000,
+                **self._client_kwargs(),
+            )
+        except ssl.SSLCertVerificationError as e:
+            raise ConnectionError("Kafka's certificate is not trusted") from e
+        except NoBrokersAvailable as e:
+            raise ConnectionError("Kafka cannot be reached") from e
+        except IncompatibleBrokerVersion as e:
+            # What kafka-python makes of a refused login while it still
+            # finds out the broker's version.
+            if "sasl_mechanism" not in self.config:
+                raise
+            raise ConnectionError(
+                "Kafka refused the username or password"
+            ) from e
         return self.admin_client
 
     def _get_producer(self) -> KafkaProducer:
