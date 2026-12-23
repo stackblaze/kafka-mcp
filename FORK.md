@@ -14,6 +14,10 @@ broker model as [`postgres-dba-mcp`] / [`redis-dba-mcp`] / [`mysql-dba-mcp`].
    `restricted|unrestricted` — read via the lowlevel `request_ctx` contextvar so
    tools need no `Context` plumbing. Per-`(bootstrap, restricted)` `KafkaManager`
    cache. Missing header / invalid mode ⇒ **restricted** (fail safe).
+   A Kafka with a password also gets `X-Kubero-Kafka-Username`,
+   `X-Kubero-Kafka-Password` and `X-Kubero-Kafka-CA` (base64 of the PEM):
+   SCRAM-SHA-512 over TLS, certificate and host name checked. Without them the
+   connection is plaintext as before.
 
 2. **Restricted (read-only) mode** (`kafka_utils.py`): `create_topic`,
    `delete_topic`, `send_message` refuse via `_require_unrestricted()` BEFORE

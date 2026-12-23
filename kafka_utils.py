@@ -10,6 +10,7 @@ fail-safe surface the kubero chat broker grants on production add-ons.
 
 import json
 import logging
+import ssl
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +32,19 @@ class RestrictedError(PermissionError):
     """Raised when a write op is attempted on a read-only (restricted) add-on."""
 
 
+def scram_over_tls(username: str, password: str, ca_pem: str) -> Dict[str, Any]:
+    """Client settings: SCRAM-SHA-512 over TLS, trusting only the given CA."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # checks chain + host name
+    context.load_verify_locations(cadata=ca_pem)
+    return {
+        "security_protocol": "SASL_SSL",
+        "sasl_mechanism": "SCRAM-SHA-512",
+        "sasl_plain_username": username,
+        "sasl_plain_password": password,
+        "ssl_context": context,
+    }
+
+
 class KafkaManager:
     """Manages Kafka connections and operations."""
 
@@ -47,10 +61,19 @@ class KafkaManager:
         self.producer = None
 
     @classmethod
-    def from_bootstrap(cls, bootstrap: str, restricted: bool = False) -> "KafkaManager":
+    def from_bootstrap(
+        cls,
+        bootstrap: str,
+        restricted: bool = False,
+        security: Optional[Dict[str, Any]] = None,
+    ) -> "KafkaManager":
         """Build a manager from a bootstrap-servers string (connection-from-request)."""
         return cls(
-            config={"bootstrap.servers": bootstrap, "client.id": "kubero-kafka-mcp"},
+            config={
+                "bootstrap.servers": bootstrap,
+                "client.id": "kubero-kafka-mcp",
+                **(security or {}),
+            },
             restricted=restricted,
         )
 
